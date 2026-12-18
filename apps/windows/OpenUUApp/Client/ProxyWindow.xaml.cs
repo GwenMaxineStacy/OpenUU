@@ -96,6 +96,13 @@ public partial class ProxyWindow : Window
     private readonly uint[] _downClickCount = { 1, 1, 1 };
     private double _wheelLineRemainder;
     private long _lastWheelMs;
+    private double _hWheelLineRemainder;
+    private long _lastHWheelMs;
+    private bool _rawMouseObserverRegistered;
+    private IntPtr _lastRawVWheelDevice;
+    private long _lastRawVWheelMs;
+    private IntPtr _lastRawHWheelDevice;
+    private long _lastRawHWheelMs;
     private uint? _remoteCopyClipboardSeq;
     private readonly List<DragOutItemDescriptor> _pendingDragOutItems = new();
     private readonly Dictionary<int, (uint WindowId, uint CgKey, uint Modifiers)> _activeSentKeys = new();
@@ -274,6 +281,7 @@ public partial class ProxyWindow : Window
 
         ApplyExStylesForPopover();
 
+        _rawMouseObserverRegistered = MouseWheelDirectionResolver.TryRegisterWindowRawMouseObserver(_hwnd);
         _hwndSource = HwndSource.FromHwnd(_hwnd);
         _hwndSource?.AddHook(WndProc);
 
@@ -283,6 +291,40 @@ public partial class ProxyWindow : Window
 
     private IntPtr WndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
     {
+        if (msg == MouseWheelDirectionResolver.WM_INPUT)
+        {
+            if (MouseWheelDirectionResolver.TryExtractRawMouseWheelSource(
+                    lParam,
+                    out IntPtr devHandle,
+                    out bool isVWheel,
+                    out bool isHWheel))
+            {
+                long nowMs = Environment.TickCount64;
+                if (isVWheel)
+                {
+                    _lastRawVWheelDevice = devHandle;
+                    _lastRawVWheelMs = nowMs;
+                }
+                if (isHWheel)
+                {
+                    _lastRawHWheelDevice = devHandle;
+                    _lastRawHWheelMs = nowMs;
+                }
+            }
+            return IntPtr.Zero;
+        }
+
+        if (msg == MouseWheelDirectionResolver.WM_MOUSEHWHEEL)
+        {
+            int rawHDelta = unchecked((short)((wParam.ToInt64() >> 16) & 0xFFFF));
+            if (HandleSurfaceHorizontalMouseWheel(rawHDelta))
+            {
+                handled = true;
+                return new IntPtr(1);
+            }
+            return IntPtr.Zero;
+        }
+
         if (IsFloatingPopover)
             return IntPtr.Zero;
 
@@ -985,12 +1027,21 @@ public partial class ProxyWindow : Window
         var (rx, ry) = MapRemotePoint(local);
         uint mods = KeyCodeMapper.BuildClientModifiers(Keyboard.Modifiers, MapCtrlToMacCommand);
 
-        // Accumulate sub-notch wheel deltas so smooth wheels / precision pads (Delta < 20) are not rounded to 0 on macOS Host.
         long now = Environment.TickCount64;
-        if (now - _lastWheelMs > 500 || (_wheelLineRemainder != 0 && Math.Sign(e.Delta) != Math.Sign(_wheelLineRemainder)))
+        bool hasRecentRaw = _lastRawVWheelMs != 0 && (now - _lastRawVWheelMs) <= 120;
+        var wheelInversion = MouseWheelDirectionResolver.GetClientWheelInversion(
+            _lastRawVWheelDevice,
+            hasRecentRaw,
+            IsActive,
+            _rawMouseObserverRegistered
+        );
+        int physicalDelta = MouseWheelDirectionResolver.NormalizeClientVerticalWheelDelta(e.Delta, wheelInversion);
+
+        // Accumulate sub-notch wheel deltas so smooth wheels / precision pads (Delta < 20) are not rounded to 0 on macOS Host.
+        if (now - _lastWheelMs > 500 || (_wheelLineRemainder != 0 && Math.Sign(physicalDelta) != Math.Sign(_wheelLineRemainder)))
             _wheelLineRemainder = 0;
         _lastWheelMs = now;
-        _wheelLineRemainder += e.Delta / 120.0 * 3.0;
+        _wheelLineRemainder += physicalDelta / 120.0 * 3.0;
         int lines = (int)Math.Truncate(_wheelLineRemainder);
         _wheelLineRemainder -= lines;
         if (lines == 0)
@@ -1001,6 +1052,40 @@ public partial class ProxyWindow : Window
 
         _bridge.SendScroll(_currentWindowId, rx, ry, deltaX: 0f, deltaY: lines, isContinuous: false, modifiers: mods);
         e.Handled = true;
+    }
+
+    private bool HandleSurfaceHorizontalMouseWheel(int rawHDelta)
+    {
+        if (_currentWindowId == 0 || rawHDelta == 0 || !InteractiveSurface.IsMouseOver)
+            return false;
+
+        var local = System.Windows.Input.Mouse.GetPosition(InteractiveSurface);
+        var (rx, ry) = MapRemotePoint(local);
+        uint mods = KeyCodeMapper.BuildClientModifiers(Keyboard.Modifiers, MapCtrlToMacCommand);
+
+        long now = Environment.TickCount64;
+        bool hasRecentRaw = _lastRawHWheelMs != 0 && (now - _lastRawHWheelMs) <= 120;
+        var wheelInversion = MouseWheelDirectionResolver.GetClientWheelInversion(
+            _lastRawHWheelDevice,
+            hasRecentRaw,
+            IsActive,
+            _rawMouseObserverRegistered
+        );
+        int physicalHDelta = MouseWheelDirectionResolver.NormalizeClientHorizontalWheelDelta(rawHDelta, wheelInversion);
+
+        // Win32 WM_MOUSEHWHEEL positive = tilt right; OpenUU wire convention positive deltaX = scroll left.
+        double wireStep = -physicalHDelta / 120.0 * 3.0;
+        if (now - _lastHWheelMs > 500 || (_hWheelLineRemainder != 0 && Math.Sign(wireStep) != Math.Sign(_hWheelLineRemainder)))
+            _hWheelLineRemainder = 0;
+        _lastHWheelMs = now;
+        _hWheelLineRemainder += wireStep;
+        int linesX = (int)Math.Truncate(_hWheelLineRemainder);
+        _hWheelLineRemainder -= linesX;
+        if (linesX == 0)
+            return true;
+
+        _bridge.SendScroll(_currentWindowId, rx, ry, deltaX: linesX, deltaY: 0f, isContinuous: false, modifiers: mods);
+        return true;
     }
 
     private void OnSurfacePreviewKeyDown(object sender, System.Windows.Input.KeyEventArgs e)
