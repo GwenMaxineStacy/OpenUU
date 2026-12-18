@@ -639,8 +639,15 @@ public sealed class InputInjector : IDisposable
         }
         else
         {
-            wheelY = (int)Math.Round(deltaY * 120f);
-            wheelX = (int)Math.Round(-deltaX * 120f);
+            var hostWheelInversion = MouseWheelDirectionResolver.GetHostWheelInversion(IsRunningAsSystem);
+            var (effDeltaX, effDeltaY) = MouseWheelDirectionResolver.ApplyHostWheelInversion(
+                deltaX,
+                deltaY,
+                isContinuous: false,
+                hostWheelInversion
+            );
+            wheelY = (int)Math.Round(effDeltaY * 120f);
+            wheelX = (int)Math.Round(-effDeltaX * 120f);
         }
 
         if (wheelY != 0)
